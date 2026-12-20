@@ -3,9 +3,12 @@ package internal
 import (
 	"container/heap"
 	"fmt"
+	"go/token"
+	"go/types"
 
 	"github.com/ebukreev/go-z3/z3"
 	"golang.org/x/tools/go/ssa"
+	"symbolic-execution-course/internal/memory"
 	ssabuilder "symbolic-execution-course/internal/ssa"
 	"symbolic-execution-course/internal/symbolic"
 	"symbolic-execution-course/internal/translator"
@@ -39,7 +42,9 @@ func Analyse(source string, functionName string) []Interpreter {
 	ctx.Config().SetUint("timeout", solverTimeoutMs)
 
 	heap.Init(&analyser.StatesQueue)
-	analyser.addState(analyser.initialState(function))
+	for _, state := range analyser.initialStates(function) {
+		analyser.addState(state)
+	}
 
 	steps := 0
 	for analyser.StatesQueue.Len() > 0 && steps < maxSteps {
@@ -69,26 +74,89 @@ func Analyse(source string, functionName string) []Interpreter {
 	return analyser.Results
 }
 
-func (analyser *Analyser) initialState(function *ssa.Function) Interpreter {
-	frame := CallStackFrame{
-		Function:    function,
-		LocalMemory: make(map[string]symbolic.SymbolicExpression),
-		Block:       function.Blocks[0],
-		InstrIndex:  0,
-		BlockVisits: map[int]int{0: 1},
-	}
-	for _, param := range function.Params {
-		paramType, ok := convertType(param.Type())
-		if ok {
-			frame.LocalMemory[param.Name()] = symbolic.NewSymbolicVariable(param.Name(), paramType)
+func (a *Analyser) initialStates(f *ssa.Function) []Interpreter {
+	h := memory.NewSymbolicMemory()
+	states := []Interpreter{{CallStack: []CallStackFrame{newFrame(f)}, Analyser: a, Heap: &h, nextAddress: integer(0), PathCondition: symbolic.NewBoolConstant(true)}}
+	for _, p := range f.Params {
+		iface, ok := p.Type().Underlying().(*types.Interface)
+		if !ok {
+			for j := range states {
+				s := &states[j]
+				s.frame().LocalMemory[p.Name()] = s.input(p.Name(), p.Type())
+			}
+			continue
 		}
-	}
 
-	return Interpreter{
-		CallStack:     []CallStackFrame{frame},
-		Analyser:      analyser,
-		PathCondition: symbolic.NewBoolConstant(true),
+		var alternatives []Interpreter
+		tag := symbolic.NewSymbolicVariable(p.Name()+".type", symbolic.IntType)
+		scope := a.Package.Pkg.Scope()
+		for _, state := range states {
+			add := func(t types.Type, id int64) {
+				s := state.copyState()
+				s.PathCondition = both(s.PathCondition, compare(token.EQL, tag, integer(id)))
+				v := scalar(integer(id))
+				if t != nil {
+					v.dynamic = t
+					v.parts = []runtimeValue{s.input(p.Name()+"."+t.String(), t)}
+				}
+				s.frame().LocalMemory[p.Name()] = v
+				alternatives = append(alternatives, s)
+			}
+			add(nil, 0)
+			id := int64(1)
+			for _, name := range scope.Names() {
+				obj, ok := scope.Lookup(name).(*types.TypeName)
+				if !ok {
+					continue
+				}
+				if _, abstract := obj.Type().Underlying().(*types.Interface); abstract {
+					continue
+				}
+				for _, t := range []types.Type{obj.Type(), types.NewPointer(obj.Type())} {
+					if types.Implements(t, iface) {
+						add(t, id)
+						id++
+					}
+				}
+			}
+		}
+		states = alternatives
 	}
+	return states
+}
+
+func (s *Interpreter) input(name string, t types.Type) runtimeValue {
+	if kind, ok := convertType(t); ok {
+		return scalar(symbolic.NewSymbolicVariable(name, kind))
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		addr := symbolic.NewSymbolicVariable(name, symbolic.IntType)
+		s.PathCondition = both(s.PathCondition, compare(token.GEQ, addr, integer(0)))
+		return scalar(addr)
+	case *types.Slice:
+		data := symbolic.NewSymbolicVariable(name+".data", symbolic.IntType)
+		length := symbolic.NewSymbolicVariable(name+".len", symbolic.IntType)
+		cap := symbolic.NewSymbolicVariable(name+".cap", symbolic.IntType)
+		valid := both(compare(token.GEQ, data, integer(0)), both(compare(token.GEQ, length, integer(0)), compare(token.GEQ, cap, length)))
+		nilOK := symbolic.NewLogicalOperation([]expr{nonNil(data), compare(token.EQL, cap, integer(0))}, symbolic.OR)
+		s.PathCondition = both(s.PathCondition, both(valid, nilOK))
+		return sliceValue(data, length, cap)
+	case *types.Struct:
+		parts := make([]runtimeValue, u.NumFields())
+		for i := range parts {
+			field := u.Field(i)
+			parts[i] = s.input(name+"."+field.Name(), field.Type())
+		}
+		return runtimeValue{parts: parts}
+	case *types.Array:
+		parts := make([]runtimeValue, u.Len())
+		for i := range parts {
+			parts[i] = s.input(fmt.Sprintf("%s[%d]", name, i), u.Elem())
+		}
+		return runtimeValue{parts: parts}
+	}
+	return runtimeValue{}
 }
 
 func (analyser *Analyser) addState(state Interpreter) {

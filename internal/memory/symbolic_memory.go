@@ -2,6 +2,7 @@ package memory
 
 import (
 	"fmt"
+	"maps"
 
 	"symbolic-execution-course/internal/symbolic"
 )
@@ -28,6 +29,10 @@ func NewSymbolicMemory() SymbolicMemory {
 		nextAddress: 1, // 0 зарезервирован под nil
 		arrays:      make(map[string]symbolic.SymbolicExpression),
 	}
+}
+
+func (mem *SymbolicMemory) Clone() *SymbolicMemory {
+	return &SymbolicMemory{nextAddress: mem.nextAddress, arrays: maps.Clone(mem.arrays)}
 }
 
 func (mem *SymbolicMemory) Allocate(tpe symbolic.ExpressionType) *symbolic.Ref {

@@ -36,9 +36,17 @@ func main() {
 }
 
 func runTestsWithCoverage(testFilePath string) (string, error) {
-	testDir := filepath.Dir(testFilePath)
+	testDir, err := filepath.Abs(filepath.Dir(testFilePath))
+	if err != nil {
+		return "", err
+	}
 
-	coverageFile := filepath.Join(os.TempDir(), "coverage.out")
+	profile, err := os.CreateTemp("", "symbolic-coverage-*.out")
+	if err != nil {
+		return "", err
+	}
+	coverageFile := profile.Name()
+	profile.Close()
 	defer os.Remove(coverageFile)
 
 	cmd := exec.Command("go", "test", "-v", "-coverprofile="+coverageFile, testDir)

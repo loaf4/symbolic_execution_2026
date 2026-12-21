@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
+	"time"
 
 	"github.com/ebukreev/go-z3/z3"
 	"golang.org/x/tools/go/ssa"
@@ -26,6 +27,11 @@ type Analyser struct {
 }
 
 func Analyse(source string, functionName string) []Interpreter {
+	return analyse(source, functionName, 0)
+}
+
+func analyse(source string, functionName string, budget time.Duration) []Interpreter {
+	started := time.Now()
 	builder := ssabuilder.NewBuilder()
 	function, err := builder.ParseAndBuildSSA(source, functionName)
 	if err != nil {
@@ -38,16 +44,31 @@ func Analyse(source string, functionName string) []Interpreter {
 		PathSelector: &DfsPathSelector{},
 		Z3Translator: translator.NewZ3Translator(),
 	}
+	if budget > 0 {
+		analyser.PathSelector = &BfsPathSelector{}
+	}
 	ctx := analyser.Z3Translator.GetContext().(*z3.Context)
 	ctx.Config().SetUint("timeout", solverTimeoutMs)
 
 	heap.Init(&analyser.StatesQueue)
 	for _, state := range analyser.initialStates(function) {
 		analyser.addState(state)
+		if budget > 0 {
+			for _, param := range function.Params {
+				kind, ok := convertType(param.Type())
+				if ok && kind == symbolic.FloatType {
+					seed := state.copyState()
+					seed.PathCondition = both(seed.PathCondition, compare(token.EQL, seed.resolveExpression(param), symbolic.NewFloatConstant(1)))
+					seed.frame().LocalMemory[param.Name()] = scalar(symbolic.NewFloatConstant(1))
+					analyser.addState(seed)
+					break
+				}
+			}
+		}
 	}
 
 	steps := 0
-	for analyser.StatesQueue.Len() > 0 && steps < maxSteps {
+	for analyser.StatesQueue.Len() > 0 && steps < maxSteps && (budget == 0 || time.Since(started) < budget) {
 		state := heap.Pop(&analyser.StatesQueue).(*Item).value
 		frame := state.frame()
 		instr := frame.Block.Instrs[frame.InstrIndex]
